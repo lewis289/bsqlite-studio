@@ -1,0 +1,45 @@
+# Blood toolchain cache & build artifacts
+.blood/
+target/
+*.app/
+/bsqlite-studio
+/sqlite_studio
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.dSYM/
+
+# Local SQLite databases & sidecar files
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.s3db
+*-wal
+*-shm
+*-journal
+
+# Local saved quick functions
+quick_functions.json
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

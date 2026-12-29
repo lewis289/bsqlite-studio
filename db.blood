@@ -1,0 +1,350 @@
+namespace bsqlite_studio
+
+pub struct TableInfo {
+    pub name: str
+    pub kind: str
+}
+
+pub struct ColumnDraft {
+    pub name: str
+    pub col_type: str
+    pub primary_key: bool = false
+    pub not_null: bool = false
+}
+
+pub struct CreateTablePlan {
+    pub sql: str
+    pub error: str
+}
+
+pub struct QueryResult {
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub is_null: Vec<Vec<bool>>
+    pub status: str
+    pub elapsed_ms: f64
+}
+
+pub fn format_val(v: bsqlite.OwnedVal) -> (str, bool) {
+    match v {
+        .Null => ("NULL", true)
+        .Int(n) => ("$n", false)
+        .Real(x) => ("$x", false)
+        .Text(bytes) => {
+            let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+                std.Malformed { .. } => "<text ${bytes.len()} B>"
+            }
+            (text, false)
+        }
+        .Blob(bytes) => ("<blob ${bytes.len()} B>", false)
+    }
+}
+
+fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 {
+        b - 32u8
+    } else {
+        b
+    }
+}
+
+fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn strip_leading_sql_noise(raw: str) -> str {
+    let cur = raw.trim()
+    loop {
+        if cur.starts_with("--") {
+            let nl = cur.find("\n") catch { NotFound => return "" }
+            cur = cur[nl + 1..cur.len()].trim()
+            continue
+        }
+        break
+    }
+    cur
+}
+
+pub fn is_read_query(raw_sql: str) -> bool {
+    let cleaned = strip_leading_sql_noise(raw_sql)
+    if cleaned.is_empty() {
+        return false
+    }
+    let upper = to_ascii_upper(cleaned)
+    upper.starts_with("SELECT")
+        || upper.starts_with("PRAGMA")
+        || upper.starts_with("VALUES")
+        || upper.starts_with("WITH")
+        || upper.starts_with("EXPLAIN")
+}
+
+pub fn has_returning_clause(raw_sql: str) -> bool {
+    let upper = to_ascii_upper(raw_sql)
+    upper.contains(" RETURNING ") || upper.contains("\nRETURNING ") || upper.ends_with(" RETURNING *")
+}
+
+pub fn quote_ident(name: str) -> str {
+    let escaped = name.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn create_database(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let _ = db.exec("CREATE TABLE \"__bsqlite_bootstrap\" (id INTEGER); DROP TABLE \"__bsqlite_bootstrap\";") catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    db.close()
+}
+
+pub fn plan_create_table(table_name: str, cols: [ColumnDraft]) -> CreateTablePlan {
+    let tname = table_name.trim()
+    if tname.is_empty() {
+        return CreateTablePlan { sql: "", error: "Enter a table name." }
+    }
+    if cols.is_empty() {
+        return CreateTablePlan { sql: "", error: "Add at least one column." }
+    }
+
+    let seen: Set<str> = Set.new()
+    let pk_cols: Vec<str> = []
+    for i in 0..cols.len() {
+        let cname = cols[i].name.trim()
+        if cname.is_empty() {
+            return CreateTablePlan { sql: "", error: "Column #${i + 1} needs a name." }
+        }
+        let key = to_ascii_upper(cname)
+        if seen.contains(key) {
+            return CreateTablePlan { sql: "", error: "Duplicate column name: $cname" }
+        }
+        let _ = seen.insert(move key)
+        if cols[i].primary_key {
+            pk_cols.push(quote_ident(cname))
+        }
+    }
+
+    let defs: Vec<str> = []
+    let inline_pk = pk_cols.len() == 1
+    for i in 0..cols.len() {
+        let col = cols[i]
+        let cname = quote_ident(col.name.trim())
+        let ctype = if col.col_type.trim().is_empty() { "TEXT" } else { col.col_type.trim() }
+        let def = "$cname $ctype"
+        if inline_pk && col.primary_key {
+            def.push(" PRIMARY KEY")
+        }
+        if col.not_null {
+            def.push(" NOT NULL")
+        }
+        defs.push(move def)
+    }
+
+    if pk_cols.len() > 1 {
+        let pk_list = std.text.join(pk_cols, ", ")
+        defs.push("PRIMARY KEY ($pk_list)")
+    }
+
+    let body = std.text.join(defs, ", ")
+    CreateTablePlan {
+        sql: "CREATE TABLE ${quote_ident(tname)} ($body)"
+        error: ""
+    }
+}
+
+pub fn create_table(path: str, table_name: str, cols: [ColumnDraft]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let plan = plan_create_table(table_name, cols)
+    if !plan.error.is_empty() {
+        fail .Usage
+    }
+    let db = bsqlite.Database.open_rw(path)?
+    let _ = db.exec(plan.sql) catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    db.close()
+    plan.sql
+}
+
+pub fn list_tables(path: str) -> Vec<TableInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let rs = db.query("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name") catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    db.close()
+
+    let tables: Vec<TableInfo> = []
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            let name = if row.vals.get_view(0) is .Some(v) {
+                let (s, _) = format_val(v)
+                s
+            } else {
+                ""
+            }
+            let kind = if row.vals.get_view(1) is .Some(v) {
+                let (s, _) = format_val(v)
+                s
+            } else {
+                "table"
+            }
+            if !name.is_empty() {
+                tables.push(TableInfo { name: name, kind: kind })
+            }
+        }
+    }
+    tables
+}
+
+fn rowset_to_result(rs: bsqlite.RowSet, elapsed_ms: f64) -> QueryResult {
+    let cols: Vec<str> = []
+    for i in 0..rs.columns.len() {
+        cols.push(rs.columns[i].name.clone())
+    }
+
+    let rows: Vec<Vec<str>> = []
+    let nulls: Vec<Vec<bool>> = []
+    for r in 0..rs.rows.len() {
+        let out_row: Vec<str> = []
+        let out_null: Vec<bool> = []
+        let src_row = rs.rows[r]
+        for c in 0..src_row.vals.len() {
+            let (txt, is_n) = format_val(src_row.vals[c])
+            out_row.push(txt)
+            out_null.push(is_n)
+        }
+        rows.push(move out_row)
+        nulls.push(move out_null)
+    }
+
+    let n = rows.len()
+    let noun = if n == 1 { "row" } else { "rows" }
+    QueryResult {
+        columns: move cols
+        rows: move rows
+        is_null: move nulls
+        status: "$n $noun returned"
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_sql(path: str, raw_sql: str) -> QueryResult needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = raw_sql.trim()
+    if sql.is_empty() {
+        return QueryResult {
+            columns: []
+            rows: []
+            is_null: []
+            status: "Enter a SQL query to run"
+            elapsed_ms: 0.0
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let db = bsqlite.Database.open_rw(path)?
+
+    if is_read_query(sql) {
+        let rs = db.query(sql) catch {
+            e => {
+                db.close()
+                fail e
+            }
+        }
+        db.close()
+        let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        return rowset_to_result(rs, elapsed_ms)
+    }
+
+    if has_returning_clause(sql) {
+        let rs = db.returning(sql) catch {
+            e => {
+                db.close()
+                fail e
+            }
+        }
+        db.close()
+        let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        return rowset_to_result(rs, elapsed_ms)
+    }
+
+    let outcome = db.exec(sql) catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    db.close()
+    let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let noun = if outcome.changes == 1 { "row" } else { "rows" }
+    QueryResult {
+        columns: ["changes", "last_insert_rowid"]
+        rows: [["${outcome.changes}", "${outcome.last_insert_rowid}"]]
+        is_null: [[false, false]]
+        status: "OK — ${outcome.changes} $noun affected"
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn ensure_sample_db(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if (std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    let db = bsqlite.Database.open_rw(path)?
+    let _ = db.exec("""
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            language TEXT NOT NULL,
+            status TEXT NOT NULL,
+            stars INTEGER NOT NULL,
+            binary_mb REAL
+        );
+        CREATE TABLE contributors (
+            id INTEGER PRIMARY KEY,
+            handle TEXT NOT NULL,
+            role TEXT NOT NULL,
+            commits INTEGER NOT NULL,
+            location TEXT
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY,
+            project_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            done INTEGER NOT NULL,
+            notes TEXT
+        );
+        INSERT INTO projects (id, name, language, status, stars, binary_mb) VALUES
+            (1, 'blood', 'Blood', 'pre-alpha', 4820, 48.0),
+            (2, 'bloodshot', 'Blood', 'experimental', 1940, 5.1),
+            (3, 'opencode', 'TypeScript', 'active', 24100, 18.4),
+            (4, 'bsqlite-studio', 'Blood', 'local', 1, 6.1);
+        INSERT INTO contributors (id, handle, role, commits, location) VALUES
+            (1, 'kit', 'compiler', 812, 'San Francisco'),
+            (2, 'maya', 'gpu-ui', 435, 'Seattle'),
+            (3, 'devon', 'storage', 319, 'New York'),
+            (4, 'alex', 'qa', 148, NULL);
+        INSERT INTO tasks (id, project_id, title, priority, done, notes) VALUES
+            (1, 4, 'Wire up bsqlite file queries', 'high', 1, 'Pure Blood SQLite 3 engine'),
+            (2, 4, 'Add native macOS Open File dialog', 'high', 1, 'Uses ui.desktop.open_files'),
+            (3, 4, 'Support table explorer sidebar', 'medium', 1, 'Reads sqlite_master'),
+            (4, 1, 'Harden ownership checker edge cases', 'high', 0, 'Pre-1.0 milestone'),
+            (5, 2, 'Render festive 3D Christmas tree', 'low', 0, NULL);
+    """) catch {
+        e => {
+            db.close()
+            fail e
+        }
+    }
+    db.close()
+}

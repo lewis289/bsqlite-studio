@@ -1,0 +1,159 @@
+namespace bsqlite_studio
+
+test "sample db creation, table discovery, and querying" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-studio-test")?
+        defer { let _ = try tmp.close() }
+        let db_path = std.path.join(tmp.path(), "demo.db")
+
+        ensure_sample_db(db_path)?
+        let tables = list_tables(db_path)?
+        assert tables.len() == 3
+
+        let res = run_sql(db_path, "SELECT name, stars FROM projects WHERE language = 'Blood' ORDER BY stars DESC")?
+        assert res.columns.len() == 2
+        assert res.columns[0] == "name"
+        assert res.rows.len() == 3
+        assert res.rows[0][0] == "blood"
+
+        let insert_res = run_sql(db_path, "INSERT INTO projects (id, name, language, status, stars, binary_mb) VALUES (99, 'test_proj', 'Blood', 'alpha', 42, 2.5)")?
+        assert insert_res.rows.len() == 1
+        assert insert_res.rows[0][0] == "1"
+
+        let check_res = run_sql(db_path, "SELECT name FROM projects WHERE id = 99")?
+        assert check_res.rows.len() == 1
+        assert check_res.rows[0][0] == "test_proj"
+    }
+}
+
+test "query classification and formatting" {
+    assert is_read_query("SELECT 1")
+    assert is_read_query("  -- comment\n  select * from foo")
+    assert is_read_query("PRAGMA table_info(projects)")
+    assert is_read_query("WITH cte AS (SELECT 1) SELECT * FROM cte")
+    assert !is_read_query("INSERT INTO foo VALUES (1)")
+    assert !is_read_query("CREATE TABLE bar (id INTEGER)")
+
+    let (null_txt, is_n) = format_val(.Null)
+    assert null_txt == "NULL"
+    assert is_n
+
+    let (int_txt, is_n2) = format_val(.Int(123))
+    assert int_txt == "123"
+    assert !is_n2
+}
+
+test "create new database and create tables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-studio-create")?
+        defer { let _ = try tmp.close() }
+        let db_path = std.path.join(tmp.path(), "fresh.db")
+
+        create_database(db_path)?
+        assert (std.sys.Fs.exists(db_path) ?? false)
+        let initial_tables = list_tables(db_path)?
+        assert initial_tables.is_empty()
+
+        let cols = [
+            ColumnDraft { name: "id", col_type: "INTEGER", primary_key: true, not_null: false }
+            ColumnDraft { name: "title", col_type: "TEXT", primary_key: false, not_null: true }
+            ColumnDraft { name: "score", col_type: "REAL", primary_key: false, not_null: false }
+        ]
+        let ddl = create_table(db_path, "notes", cols)?
+        assert ddl == "CREATE TABLE \"notes\" (\"id\" INTEGER PRIMARY KEY, \"title\" TEXT NOT NULL, \"score\" REAL)"
+
+        let tables = list_tables(db_path)?
+        assert tables.len() == 1
+        assert tables[0].name == "notes"
+
+        let _ = run_sql(db_path, "INSERT INTO notes (title, score) VALUES ('hello blood', 9.5)")?
+        let res = run_sql(db_path, "SELECT title, score FROM notes")?
+        assert res.rows.len() == 1
+        assert res.rows[0][0] == "hello blood"
+
+        // Duplicate column validation
+        let dup = plan_create_table("bad", [
+            ColumnDraft { name: "id", col_type: "INTEGER" }
+            ColumnDraft { name: "ID", col_type: "TEXT" }
+        ])
+        assert !dup.error.is_empty()
+
+        // Composite PK SQL generation
+        let comp = plan_create_table("edges", [
+            ColumnDraft { name: "src", col_type: "INTEGER", primary_key: true }
+            ColumnDraft { name: "dst", col_type: "INTEGER", primary_key: true }
+        ])
+        assert comp.error.is_empty()
+        assert comp.sql == "CREATE TABLE \"edges\" (\"src\" INTEGER, \"dst\" INTEGER, PRIMARY KEY (\"src\", \"dst\"))"
+    }
+}
+
+test "window title bar naming" {
+    let empty_state = AppState {}
+    assert window_title(empty_state) == "bsqlite Studio"
+
+    let open_state = AppState { connected_path: "/Users/beau/data/sample.db" }
+    assert window_title(open_state) == "bsqlite Studio — sample.db"
+}
+
+test "quick functions validation, upsert, and json persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-studio-qfn")?
+        defer { let _ = try tmp.close() }
+        let store_path = std.path.join(tmp.path(), "quick_functions.json")
+
+        assert !validate_quick_function("", "SELECT 1").is_empty()
+        assert !validate_quick_function("Ping", "   ").is_empty()
+        assert validate_quick_function("Ping", "SELECT 1").is_empty()
+
+        // Missing file falls back to built-in defaults
+        let funcs = load_quick_functions(store_path)
+        assert funcs.len() == 3
+
+        // Add a new function and update an existing one
+        upsert_quick_function(mut funcs, "Open Tasks", "SELECT * FROM tasks WHERE done = 0")
+        assert funcs.len() == 4
+        upsert_quick_function(mut funcs, "Open Tasks", "SELECT id, title FROM tasks WHERE done = 0")
+        assert funcs.len() == 4
+        assert funcs[3].sql == "SELECT id, title FROM tasks WHERE done = 0"
+
+        // Save and reload round-trip
+        save_quick_functions(store_path, funcs)?
+        let reloaded = load_quick_functions(store_path)
+        assert reloaded.len() == 4
+        assert reloaded[3].name == "Open Tasks"
+        assert reloaded[3].sql == "SELECT id, title FROM tasks WHERE done = 0"
+    }
+}
+
+test "query tabs lifecycle and history recording" {
+    let s = AppState {}
+    assert s.tabs.len() == 1
+    assert s.active_tab == 0
+
+    open_new_tab(mut s, "Analytics", "SELECT count(*) FROM projects")
+    assert s.tabs.len() == 2
+    assert s.active_tab == 1
+    assert s.tabs[1].title == "Analytics"
+    assert s.tabs[1].sql_field.value == "SELECT count(*) FROM projects"
+
+    open_new_tab(mut s, "", "")
+    assert s.tabs.len() == 3
+    assert s.active_tab == 2
+
+    close_tab_at(mut s, 1)
+    assert s.tabs.len() == 2
+    assert s.active_tab == 1
+
+    // Closing the last remaining tab resets cleanly to a fresh tab
+    close_tab_at(mut s, 1)
+    close_tab_at(mut s, 0)
+    assert s.tabs.len() == 1
+    assert s.active_tab == 0
+    assert s.tabs[0].title == "Query 1"
+
+    record_history(mut s, "projects", "SELECT * FROM projects", "4 rows returned", "0.2 ms", true)
+    assert s.history.len() == 1
+    assert s.history[0].ok
+    assert s.history[0].tab_title == "projects"
+}

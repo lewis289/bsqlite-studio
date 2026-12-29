@@ -1,0 +1,1784 @@
+namespace bsqlite_studio
+
+const APP_TITLE: str = "bsqlite Studio"
+const BSQLITE_VERSION: str = "v0.0.25"
+const BLOOD_REPO_URL: str = "https://github.com/anomalyco/blood"
+const BSQLITE_PKG_URL: str = "https://github.com/anomalyco/blood/tree/v0.0.25/pkg/bsqlite"
+const BSQLITE_README_URL: str = "https://github.com/anomalyco/blood/blob/v0.0.25/pkg/bsqlite/README.md"
+
+pub struct ColumnRowState {
+    pub name_field: ui.TextField = ui.TextField {}
+    pub type_ix: u64 = 1
+    pub primary_key: bool = false
+    pub not_null: bool = false
+}
+
+pub struct QueryTab {
+    pub id: u64 = 1
+    pub title: str = "Query 1"
+    pub sql_field: ui.TextField = ui.TextField {}
+    pub columns: Vec<str> = []
+    pub rows: Vec<Vec<str>> = []
+    pub is_null: Vec<Vec<bool>> = []
+    pub status_text: str = "Ready"
+    pub error_text: str = ""
+    pub elapsed_text: str = ""
+    pub has_run: bool = false
+    pub run_count: u64 = 0
+}
+
+pub struct QueryLogEntry {
+    pub id: u64
+    pub tab_title: str
+    pub sql: str
+    pub status: str
+    pub elapsed: str
+    pub ok: bool
+}
+
+pub enum Msg {
+    DbPathChanged(ui.FieldChange)
+    SqlChanged(ui.FieldChange)
+    BrowseDb
+    NewDb
+    ConnectDb
+    SelectTable(str)
+    RunQuery
+    ClearQuery
+    ReloadTables
+    NewQueryTab
+    SelectQueryTab(u64)
+    CloseQueryTab(u64)
+    ToggleHistory
+    OpenHistoryEntry(u64)
+    ClearHistory
+    OpenCreateTable
+    CloseCreateTable
+    TableNameChanged(ui.FieldChange)
+    ColNameChanged { ix: u64, change: ui.FieldChange }
+    ColTypeChanged { ix: u64, type_ix: u64 }
+    ColTogglePk(u64)
+    ColToggleNotNull(u64)
+    AddColumn
+    RemoveColumn(u64)
+    SubmitCreateTable
+    OpenEngineInfo
+    CloseEngineInfo
+    OpenExternalUrl(str)
+    OpenCreateQuickFn(str)
+    CloseCreateQuickFn
+    QuickFnNameChanged(ui.FieldChange)
+    QuickFnSqlChanged(ui.FieldChange)
+    UseEditorSqlInQuickFn
+    SubmitQuickFn
+    RunQuickFn(u64)
+    DeleteQuickFn(u64)
+}
+
+pub struct AppState {
+    pub db_field: ui.TextField = ui.TextField {}
+    pub connected_path: str = ""
+    pub tables: Vec<TableInfo> = []
+    pub selected_table: str = ""
+    pub tabs: Vec<QueryTab> = [QueryTab {}]
+    pub active_tab: u64 = 0
+    pub next_tab_id: u64 = 2
+    pub history: Vec<QueryLogEntry> = []
+    pub next_history_id: u64 = 1
+    pub show_history: bool = false
+    pub banner_error: str = ""
+    pub create_table_open: bool = false
+    pub new_table_field: ui.TextField = ui.TextField {}
+    pub new_table_cols: Vec<ColumnRowState> = []
+    pub create_table_error: str = ""
+    pub engine_info_open: bool = false
+    pub engine_info_error: str = ""
+    pub quick_functions: Vec<QuickFunction> = []
+    pub active_quick_fn: str = ""
+    pub create_qfn_open: bool = false
+    pub qfn_name_field: ui.TextField = ui.TextField {}
+    pub qfn_sql_field: ui.TextField = ui.TextField {}
+    pub create_qfn_error: str = ""
+    pub quick_functions_path: str = "quick_functions.json"
+    pub app_icon: ui.ImageId = ui.ImageId.none()
+}
+
+fn ensure_valid_tab(mut s: AppState) {
+    if s.tabs.is_empty() {
+        let id = s.next_tab_id
+        s.next_tab_id += 1
+        s.tabs.push(QueryTab { id: id, title: "Query $id" })
+        s.active_tab = 0
+        return
+    }
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1
+    }
+}
+
+pub fn open_new_tab(mut s: AppState, title: str, sql: str) {
+    let id = s.next_tab_id
+    s.next_tab_id += 1
+    let label = if title.trim().is_empty() { "Query $id" } else { title.trim() }
+    let tab = QueryTab { id: id, title: label }
+    if !sql.is_empty() {
+        tab.sql_field.set(sql)
+    }
+    s.tabs.push(move tab)
+    s.active_tab = s.tabs.len() - 1
+}
+
+pub fn close_tab_at(mut s: AppState, ix: u64) {
+    if ix >= s.tabs.len() {
+        return
+    }
+    if s.tabs.len() <= 1 {
+        let id = s.next_tab_id
+        s.next_tab_id += 1
+        s.tabs = [QueryTab { id: id, title: "Query 1" }]
+        s.active_tab = 0
+        return
+    }
+    let next: Vec<QueryTab> = []
+    for i in 0..s.tabs.len() {
+        if i != ix {
+            next.push(s.tabs[i].clone())
+        }
+    }
+    s.tabs = move next
+    if s.active_tab >= s.tabs.len() {
+        s.active_tab = s.tabs.len() - 1
+    } else if ix < s.active_tab {
+        s.active_tab -= 1
+    }
+}
+
+fn active_tab_sql(s: AppState) -> str {
+    if s.active_tab < s.tabs.len() {
+        s.tabs[s.active_tab].sql_field.value.clone()
+    } else {
+        ""
+    }
+}
+
+fn record_history(mut s: AppState, tab_title: str, sql: str, status: str, elapsed: str, ok: bool) {
+    let entry = QueryLogEntry {
+        id: s.next_history_id
+        tab_title: tab_title.clone()
+        sql: sql.clone()
+        status: status.clone()
+        elapsed: elapsed.clone()
+        ok: ok
+    }
+    s.next_history_id += 1
+
+    let next: Vec<QueryLogEntry> = [move entry]
+    let cap = if s.history.len() > 49 { 49 } else { s.history.len() }
+    for i in 0..cap {
+        next.push(s.history[i].clone())
+    }
+    s.history = move next
+}
+
+fn col_type_name(ix: u64) -> str {
+    match ix {
+        0 => "INTEGER"
+        1 => "TEXT"
+        2 => "REAL"
+        3 => "BLOB"
+        _ => "TEXT"
+    }
+}
+
+fn default_table_columns() -> Vec<ColumnRowState> {
+    let id_col = ColumnRowState { type_ix: 0, primary_key: true, not_null: false }
+    id_col.name_field.set("id")
+
+    let name_col = ColumnRowState { type_ix: 1, primary_key: false, not_null: true }
+    name_col.name_field.set("name")
+
+    [move id_col, move name_col]
+}
+
+fn build_drafts(cols: [ColumnRowState]) -> Vec<ColumnDraft> {
+    let out: Vec<ColumnDraft> = []
+    for i in 0..cols.len() {
+        out.push(ColumnDraft {
+            name: cols[i].name_field.value.clone()
+            col_type: col_type_name(cols[i].type_ix)
+            primary_key: cols[i].primary_key
+            not_null: cols[i].not_null
+        })
+    }
+    out
+}
+
+fn format_elapsed(ms: f64) -> str {
+    let tenths = (ms * 10.0).to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac ms"
+}
+
+fn desktop_error_text(e: ui.desktop.Error) -> str {
+    match e {
+        .Unsupported => "Native file dialog is unsupported on this platform."
+        .InvalidUrl { message } => message.clone()
+        .InvalidInput { message } => message.clone()
+        .Failed { message } => message.clone()
+    }
+}
+
+fn short_sql_preview(sql: str) -> str {
+    let single = sql.replace("\n", " ").trim()
+    if single.len() <= 72 {
+        return single
+    }
+    let cut = single.floor_char_boundary(69)
+    "${single[0..cut]}..."
+}
+
+fn refresh_tables(mut s: AppState) needs { std.sys.Fs } {
+    ensure_valid_tab(mut s)
+    let path = s.db_field.value.trim()
+    if path.is_empty() {
+        s.banner_error = "Enter, browse to, or create a SQLite database file path."
+        return
+    }
+    let found = list_tables(path) catch {
+        e => {
+            s.banner_error = "Could not open database: ${bsqlite.error_text(e)}"
+            s.tables = []
+            return
+        }
+    }
+    s.connected_path = path.clone()
+    s.tables = move found
+    s.banner_error = ""
+    let count = s.tables.len()
+    let noun = if count == 1 { "table" } else { "tables" }
+    s.tabs[s.active_tab].status_text = "Connected ($count $noun)"
+}
+
+fn execute_current_sql(mut s: AppState) needs { std.sys.Fs } {
+    ensure_valid_tab(mut s)
+    let ix = s.active_tab
+    let path = s.db_field.value.trim()
+    if path.is_empty() {
+        s.tabs[ix].error_text = "Enter or browse to a SQLite database file path first."
+        return
+    }
+    let sql = s.tabs[ix].sql_field.value.trim()
+    if sql.is_empty() {
+        s.tabs[ix].error_text = "Enter a SQL query to execute."
+        return
+    }
+
+    let was_write = !is_read_query(sql)
+    let res = run_sql(path, sql) catch {
+        e => {
+            let err_msg = bsqlite.error_text(e)
+            s.tabs[ix].error_text = err_msg.clone()
+            s.tabs[ix].status_text = "Query failed"
+            s.tabs[ix].elapsed_text = ""
+            s.tabs[ix].has_run = true
+            let tab_name = s.tabs[ix].title.clone()
+            record_history(mut s, tab_name, sql, err_msg, "", false)
+            return
+        }
+    }
+
+    let elapsed = format_elapsed(res.elapsed_ms)
+    let status_copy = res.status.clone()
+    let tab_name = s.tabs[ix].title.clone()
+
+    s.connected_path = path.clone()
+    s.banner_error = ""
+    s.tabs[ix].columns = move res.columns
+    s.tabs[ix].rows = move res.rows
+    s.tabs[ix].is_null = move res.is_null
+    s.tabs[ix].status_text = res.status
+    s.tabs[ix].elapsed_text = elapsed.clone()
+    s.tabs[ix].error_text = ""
+    s.tabs[ix].has_run = true
+    s.tabs[ix].run_count += 1
+
+    record_history(mut s, tab_name, sql, status_copy, elapsed, true)
+
+    if was_write || s.tables.is_empty() {
+        let updated = list_tables(path) catch {
+            e => {
+                s.tabs[ix].error_text = bsqlite.error_text(e)
+                return
+            }
+        }
+        s.tables = move updated
+    }
+}
+
+fn handle_msg(mut s: AppState, move msg: Msg, mut _cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.desktop.Host } {
+    ensure_valid_tab(mut s)
+    match move msg {
+        .DbPathChanged(change) => {
+            let _ = s.db_field.apply_change(change)
+        }
+        .SqlChanged(change) => {
+            let _ = s.tabs[s.active_tab].sql_field.apply_change(change)
+        }
+        .BrowseDb => {
+            let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Open SQLite Database (bsqlite)")
+                prompt: .Some("Open")
+                can_choose_files: true
+                can_choose_directories: false
+                allows_multiple: false
+                allowed_extensions: ["db", "sqlite", "sqlite3", "s3db"]
+            }) catch {
+                e => {
+                    s.banner_error = desktop_error_text(e)
+                    return
+                }
+            }
+            if picked is .Some(files) && !files.is_empty() {
+                s.db_field.set(files[0])
+                s.selected_table = ""
+                let ix = s.active_tab
+                s.tabs[ix].columns = []
+                s.tabs[ix].rows = []
+                s.tabs[ix].is_null = []
+                s.tabs[ix].elapsed_text = ""
+                s.tabs[ix].error_text = ""
+                refresh_tables(mut s)
+                if !s.tables.is_empty() {
+                    let first = s.tables[0].name.clone()
+                    s.selected_table = first.clone()
+                    s.tabs[ix].title = first.clone()
+                    s.tabs[ix].sql_field.set("SELECT * FROM ${quote_ident(first)} LIMIT 100")
+                    execute_current_sql(mut s)
+                }
+            }
+        }
+        .NewDb => {
+            let chosen = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+                title: .Some("Create New SQLite Database (bsqlite)")
+                prompt: .Some("Create")
+                default_name: .Some("new_database.db")
+                allowed_extensions: ["db", "sqlite", "sqlite3"]
+            }) catch {
+                e => {
+                    s.banner_error = desktop_error_text(e)
+                    return
+                }
+            }
+            if chosen is .Some(new_path) && !new_path.trim().is_empty() {
+                let p = new_path.trim()
+                create_database(p) catch {
+                    e => {
+                        s.banner_error = "Could not create database: ${bsqlite.error_text(e)}"
+                        return
+                    }
+                }
+                s.db_field.set(p)
+                s.connected_path = p.clone()
+                s.selected_table = ""
+                s.tables = []
+                s.banner_error = ""
+                let ix = s.active_tab
+                s.tabs[ix].title = "Query 1"
+                s.tabs[ix].columns = []
+                s.tabs[ix].rows = []
+                s.tabs[ix].is_null = []
+                s.tabs[ix].elapsed_text = ""
+                s.tabs[ix].error_text = ""
+                s.tabs[ix].sql_field.set("")
+                refresh_tables(mut s)
+                s.tabs[ix].status_text = "Created new database"
+            }
+        }
+        .ConnectDb => {
+            s.selected_table = ""
+            let ix = s.active_tab
+            s.tabs[ix].columns = []
+            s.tabs[ix].rows = []
+            s.tabs[ix].is_null = []
+            s.tabs[ix].elapsed_text = ""
+            s.tabs[ix].error_text = ""
+            refresh_tables(mut s)
+            if s.banner_error.is_empty() && !s.tables.is_empty() {
+                let first = s.tables[0].name.clone()
+                s.selected_table = first.clone()
+                s.tabs[ix].title = first.clone()
+                s.tabs[ix].sql_field.set("SELECT * FROM ${quote_ident(first)} LIMIT 100")
+                execute_current_sql(mut s)
+            }
+        }
+        .ReloadTables => {
+            refresh_tables(mut s)
+        }
+        .SelectTable(table_name) => {
+            s.selected_table = table_name.clone()
+            s.active_quick_fn = ""
+            let ix = s.active_tab
+            s.tabs[ix].title = table_name.clone()
+            s.tabs[ix].sql_field.set("SELECT * FROM ${quote_ident(table_name)} LIMIT 100")
+            execute_current_sql(mut s)
+        }
+        .RunQuery => {
+            execute_current_sql(mut s)
+        }
+        .ClearQuery => {
+            let ix = s.active_tab
+            s.tabs[ix].sql_field.set("")
+            s.tabs[ix].error_text = ""
+        }
+        .NewQueryTab => {
+            open_new_tab(mut s, "", "")
+        }
+        .SelectQueryTab(ix) => {
+            if ix < s.tabs.len() {
+                s.active_tab = ix
+            }
+        }
+        .CloseQueryTab(ix) => {
+            close_tab_at(mut s, ix)
+        }
+        .ToggleHistory => {
+            s.show_history = !s.show_history
+        }
+        .OpenHistoryEntry(ix) => {
+            if ix < s.history.len() {
+                let item = s.history[ix]
+                open_new_tab(mut s, item.tab_title.clone(), item.sql.clone())
+                s.show_history = false
+                execute_current_sql(mut s)
+            }
+        }
+        .ClearHistory => {
+            s.history = []
+        }
+        .OpenCreateTable => {
+            s.create_table_open = true
+            s.new_table_field.set("")
+            s.new_table_cols = default_table_columns()
+            s.create_table_error = ""
+        }
+        .CloseCreateTable => {
+            s.create_table_open = false
+            s.create_table_error = ""
+        }
+        .TableNameChanged(change) => {
+            let _ = s.new_table_field.apply_change(change)
+            s.create_table_error = ""
+        }
+        .ColNameChanged { ix, change } => {
+            if ix < s.new_table_cols.len() {
+                let _ = s.new_table_cols[ix].name_field.apply_change(change)
+                s.create_table_error = ""
+            }
+        }
+        .ColTypeChanged { ix, type_ix } => {
+            if ix < s.new_table_cols.len() {
+                s.new_table_cols[ix].type_ix = type_ix
+                s.create_table_error = ""
+            }
+        }
+        .ColTogglePk(ix) => {
+            if ix < s.new_table_cols.len() {
+                s.new_table_cols[ix].primary_key = !s.new_table_cols[ix].primary_key
+                s.create_table_error = ""
+            }
+        }
+        .ColToggleNotNull(ix) => {
+            if ix < s.new_table_cols.len() {
+                s.new_table_cols[ix].not_null = !s.new_table_cols[ix].not_null
+                s.create_table_error = ""
+            }
+        }
+        .AddColumn => {
+            let col = ColumnRowState { type_ix: 1, primary_key: false, not_null: false }
+            let next_n = s.new_table_cols.len() + 1
+            col.name_field.set("col_$next_n")
+            s.new_table_cols.push(move col)
+            s.create_table_error = ""
+        }
+        .RemoveColumn(ix) => {
+            if s.new_table_cols.len() > 1 && ix < s.new_table_cols.len() {
+                let next: Vec<ColumnRowState> = []
+                for i in 0..s.new_table_cols.len() {
+                    if i != ix {
+                        next.push(s.new_table_cols[i].clone())
+                    }
+                }
+                s.new_table_cols = move next
+                s.create_table_error = ""
+            }
+        }
+        .SubmitCreateTable => {
+            let path = s.db_field.value.trim()
+            if path.is_empty() {
+                s.create_table_error = "Connect to or create a database first."
+                return
+            }
+            let drafts = build_drafts(s.new_table_cols.view_of())
+            let tname = s.new_table_field.value.trim()
+            let plan = plan_create_table(tname, drafts.view_of())
+            if !plan.error.is_empty() {
+                s.create_table_error = plan.error
+                return
+            }
+            let _ = create_table(path, tname, drafts.view_of()) catch {
+                e => {
+                    s.create_table_error = "bsqlite error: ${bsqlite.error_text(e)}"
+                    return
+                }
+            }
+            s.create_table_open = false
+            s.create_table_error = ""
+            refresh_tables(mut s)
+            s.selected_table = tname.clone()
+            let ix = s.active_tab
+            s.tabs[ix].title = tname.clone()
+            s.tabs[ix].sql_field.set("SELECT * FROM ${quote_ident(tname)} LIMIT 100")
+            execute_current_sql(mut s)
+            s.tabs[ix].status_text = "Created table \"$tname\""
+        }
+        .OpenEngineInfo => {
+            s.engine_info_open = true
+            s.engine_info_error = ""
+        }
+        .CloseEngineInfo => {
+            s.engine_info_open = false
+            s.engine_info_error = ""
+        }
+        .OpenExternalUrl(url) => {
+            ui.desktop.open_url(url) catch {
+                e => {
+                    s.engine_info_error = "Could not open link: ${desktop_error_text(e)}"
+                    return
+                }
+            }
+            s.engine_info_error = ""
+        }
+        .OpenCreateQuickFn(prefill_sql) => {
+            s.create_qfn_open = true
+            s.qfn_name_field.set("")
+            s.qfn_sql_field.set(prefill_sql)
+            s.create_qfn_error = ""
+        }
+        .CloseCreateQuickFn => {
+            s.create_qfn_open = false
+            s.create_qfn_error = ""
+        }
+        .QuickFnNameChanged(change) => {
+            let _ = s.qfn_name_field.apply_change(change)
+            s.create_qfn_error = ""
+        }
+        .QuickFnSqlChanged(change) => {
+            let _ = s.qfn_sql_field.apply_change(change)
+            s.create_qfn_error = ""
+        }
+        .UseEditorSqlInQuickFn => {
+            let cur_sql = active_tab_sql(s)
+            s.qfn_sql_field.set(cur_sql.trim())
+            s.create_qfn_error = ""
+        }
+        .SubmitQuickFn => {
+            let name = s.qfn_name_field.value.trim()
+            let sql = s.qfn_sql_field.value.trim()
+            let err = validate_quick_function(name, sql)
+            if !err.is_empty() {
+                s.create_qfn_error = err
+                return
+            }
+            upsert_quick_function(mut s.quick_functions, name, sql)
+            save_quick_functions(s.quick_functions_path, s.quick_functions.clone()) catch {
+                std.sys.IoError { .. } => {
+                    s.create_qfn_error = "Could not save quick_functions.json to disk."
+                    return
+                }
+            }
+            s.create_qfn_open = false
+            s.create_qfn_error = ""
+            s.active_quick_fn = name.clone()
+            s.tabs[s.active_tab].status_text = "Saved quick function \"$name\""
+        }
+        .RunQuickFn(ix) => {
+            if ix < s.quick_functions.len() {
+                let qf = s.quick_functions[ix]
+                s.selected_table = ""
+                s.active_quick_fn = qf.name.clone()
+                let tix = s.active_tab
+                s.tabs[tix].title = qf.name.clone()
+                s.tabs[tix].sql_field.set(qf.sql.clone())
+                execute_current_sql(mut s)
+            }
+        }
+        .DeleteQuickFn(ix) => {
+            if ix < s.quick_functions.len() {
+                let removed_name = s.quick_functions[ix].name.clone()
+                let next: Vec<QuickFunction> = []
+                for i in 0..s.quick_functions.len() {
+                    if i != ix {
+                        next.push(s.quick_functions[i].clone())
+                    }
+                }
+                s.quick_functions = move next
+                if s.active_quick_fn == removed_name {
+                    s.active_quick_fn = ""
+                }
+                save_quick_functions(s.quick_functions_path, s.quick_functions.clone()) catch {
+                    std.sys.IoError { .. } => {
+                        s.banner_error = "Could not update quick_functions.json on disk."
+                        return
+                    }
+                }
+                s.tabs[s.active_tab].status_text = "Removed quick function \"$removed_name\""
+            }
+        }
+    }
+}
+
+fn draw_sidebar(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let sidebar_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let heading_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let item_style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0)
+        radius: 6.0
+        color: .Some(t.text)
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
+        pressed_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.11))
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+    let active_item_style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0)
+        radius: 6.0
+        bg: .Some(t.accent.with_alpha(0.22))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.55))
+        color: .Some(t.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let preset_style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        color: .Some(t.muted)
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
+        hover_color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let active_qfn_style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0)
+        radius: 6.0
+        bg: .Some(t.accent.with_alpha(0.20))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.50))
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let del_qfn_style = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 4.0)
+        radius: 5.0
+        color: .Some(t.subtle)
+        hover_bg: .Some(ui.Color.srgb(239u8, 68u8, 68u8, 0.22))
+        hover_color: .Some(t.text)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let empty_note = v.style(ui.Style {
+        color: .Some(t.subtle)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fill, gap: 10.0, style: sidebar_style }) { mut v =>
+        v.row("tables_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("tables_title", "TABLES (${s.tables.len()})", heading_style)
+            ui.kit.button(mut v, "refresh_btn", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ReloadTables)
+        }
+
+        ui.kit.button(
+            mut v,
+            "new_table_btn",
+            "+ New Table",
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true },
+            .Dark,
+            .OpenCreateTable,
+        )
+
+        v.scroll("tables_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            if s.tables.is_empty() {
+                v.text("no_tables", "No tables yet. Click + New Table above.", empty_note)
+            } else {
+                for i in 0..s.tables.len() {
+                    let tbl = s.tables[i]
+                    let is_active = tbl.name == s.selected_table
+                    let st = if is_active { active_item_style } else { item_style }
+                    let label = if tbl.kind == "view" { "${tbl.name} (view)" } else { tbl.name.clone() }
+                    v.button_box("tbl_$i", label, .Fill, .Hug, st, .SelectTable(tbl.name.clone()))
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "sidebar_div", .Dark)
+
+        v.row("qfn_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("qfn_title", "QUICK FUNCTIONS (${s.quick_functions.len()})", heading_style)
+            ui.kit.button(mut v, "new_qfn_btn", "+ New", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OpenCreateQuickFn(""))
+        }
+
+        v.scroll("qfn_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 155.0, gap: 4.0 }) { mut v =>
+            if s.quick_functions.is_empty() {
+                v.text("no_qfns", "No quick functions yet. Click + New.", empty_note)
+            } else {
+                for i in 0..s.quick_functions.len() {
+                    let qf = s.quick_functions[i]
+                    let is_active = qf.name == s.active_quick_fn
+                    let btn_st = if is_active { active_qfn_style } else { preset_style }
+                    v.row("qfn_row_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        v.button_box("qfn_run_$i", qf.name.clone(), .Fill, .Hug, btn_st, .RunQuickFn(i))
+                        v.button_box("qfn_del_$i", "x", .Fixed { pt: 24.0 }, .Hug, del_qfn_style, .DeleteQuickFn(i))
+                    }
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "sidebar_info_div", .Dark)
+
+        v.col("engine_footer", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("engine_foot_hdr", "ENGINE (bsqlite $BSQLITE_VERSION)", heading_style)
+            v.button_box("open_limits_btn", "Limitations & Caveats...", .Fill, .Hug, preset_style, .OpenEngineInfo)
+            v.button_box("open_pkg_repo_btn", "pkg/bsqlite on GitHub ->", .Fill, .Hug, preset_style, .OpenExternalUrl(BSQLITE_PKG_URL))
+        }
+    }
+}
+
+fn draw_query_tabs(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    let strip_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let tab_idle = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.50))
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.60))
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let tab_active = v.style(ui.Style {
+        bg: .Some(t.accent.with_alpha(0.20))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.65))
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 3.0)
+    })
+    let tab_btn_idle = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 4.0)
+        radius: 5.0
+        color: .Some(t.muted)
+        hover_color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let tab_btn_active = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 4.0)
+        radius: 5.0
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    })
+    let tab_meta_ok = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(10.5, ui.FACE_MONO)
+    })
+    let tab_meta_err = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0))
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+    })
+    let close_tab_st = v.style(ui.Style {
+        pad: ui.Insets.xy(5.0, 2.0)
+        radius: 4.0
+        color: .Some(t.subtle)
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        hover_color: .Some(t.text)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let history_btn_kind = if s.show_history { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Ghost }
+
+    v.row("query_tab_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: strip_style }) { mut v =>
+        v.row("tab_items", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..s.tabs.len() {
+                let tab = s.tabs[i]
+                let is_active = i == s.active_tab
+                let pill_st = if is_active { tab_active } else { tab_idle }
+                let btn_st = if is_active { tab_btn_active } else { tab_btn_idle }
+
+                v.row("qtab_${tab.id}", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center, style: pill_st }) { mut v =>
+                    v.button_box("qtab_sel_${tab.id}", tab.title.clone(), .Hug, .Hug, btn_st, .SelectQueryTab(i))
+                    if !tab.error_text.is_empty() {
+                        v.text("qtab_err_${tab.id}", "ERR", tab_meta_err)
+                    } else if tab.has_run {
+                        v.text("qtab_cnt_${tab.id}", "${tab.rows.len()}", tab_meta_ok)
+                    }
+                    v.button_box("qtab_x_${tab.id}", "x", .Hug, .Hug, close_tab_st, .CloseQueryTab(i))
+                }
+            }
+
+            ui.kit.button(mut v, "add_qtab_btn", "+ New Tab", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .NewQueryTab)
+        }
+
+        ui.kit.button(
+            mut v,
+            "toggle_history_btn",
+            "History (${s.history.len()})",
+            ui.kit.ButtonStyle { kind: history_btn_kind, size: .Sm },
+            .Dark,
+            .ToggleHistory,
+        )
+    }
+}
+
+fn draw_history_panel(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    if !s.show_history {
+        return
+    }
+
+    let panel_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let heading_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let row_card = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.65))
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.65))
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let sql_style = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let meta_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+
+    v.col("history_panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: panel_style }) { mut v =>
+        v.row("hist_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("hist_title", "QUERY RUN LOG (${s.history.len()})", heading_style)
+            v.row("hist_actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if !s.history.is_empty() {
+                    ui.kit.button(mut v, "hist_clear", "Clear Log", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearHistory)
+                }
+                ui.kit.button(mut v, "hist_hide", "Hide", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ToggleHistory)
+            }
+        }
+
+        if s.history.is_empty() {
+            v.text("hist_empty", "Run a query to record it here.", meta_style)
+        } else {
+            v.scroll("hist_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 175.0, gap: 6.0 }) { mut v =>
+                for i in 0..s.history.len() {
+                    let h = s.history[i]
+                    v.row("hrow_${h.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: row_card }) { mut v =>
+                        v.col("hleft_${h.id}", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                            v.text("hsql_${h.id}", short_sql_preview(h.sql), sql_style)
+                            let info = if h.elapsed.is_empty() {
+                                "${h.tab_title} · ${h.status}"
+                            } else {
+                                "${h.tab_title} · ${h.status} · ${h.elapsed}"
+                            }
+                            v.text("hmeta_${h.id}", info, meta_style)
+                        }
+                        let tone = if h.ok { ui.kit.BadgeTone.Ok } else { ui.kit.BadgeTone.Danger }
+                        let badge_txt = if h.ok { "OK" } else { "ERR" }
+                        ui.kit.badge(mut v, "hbadge_${h.id}", badge_txt, tone, .Dark)
+                        ui.kit.button(mut v, "hopen_${h.id}", "Open in Tab", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .OpenHistoryEntry(i))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_results(s: AppState, tab: QueryTab, mut v: ui.View<Msg>, t: ui.Theme) {
+    let panel_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    let heading_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let meta_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let col_hdr_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 7.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    })
+    let cell_even_style = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.55))
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.5))
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let cell_odd_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.5))
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let cell_null_even = v.style(ui.Style {
+        bg: .Some(t.bg.with_alpha(0.55))
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.5))
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(t.subtle)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let cell_null_odd = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border.with_alpha(0.5))
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(t.subtle)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+
+    let active_err = if !tab.error_text.is_empty() { tab.error_text } else { s.banner_error }
+
+    v.col("results_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: panel_style }) { mut v =>
+        v.row("results_bar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("results_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("results_title", "RESULTS · ${tab.title}", heading_style)
+                let tone = if !active_err.is_empty() {
+                    ui.kit.BadgeTone.Danger
+                } else {
+                    ui.kit.BadgeTone.Ok
+                }
+                ui.kit.badge(mut v, "status_badge", tab.status_text, tone, .Dark)
+            }
+            if !tab.elapsed_text.is_empty() {
+                v.text("elapsed_lbl", tab.elapsed_text, meta_style)
+            }
+        }
+
+        if !active_err.is_empty() {
+            ui.kit.callout(mut v, "sql_error", .Danger, "bsqlite Error", active_err, .Dark)
+        }
+
+        if tab.columns.is_empty() {
+            if s.tables.is_empty() {
+                ui.kit.empty_state(
+                    mut v,
+                    "empty_db_state",
+                    "DB",
+                    "Database is empty",
+                    "Create your first table using the table builder or run a CREATE TABLE query above.",
+                    "+ New Table",
+                    .Dark,
+                    .Some(.OpenCreateTable),
+                )
+            } else {
+                ui.kit.empty_state(
+                    mut v,
+                    "no_results",
+                    "SQL",
+                    "Ready to query",
+                    "Pick a table or quick function on the left, or write a query in this tab and hit Cmd+Enter.",
+                    "Run Query",
+                    .Dark,
+                    .Some(.RunQuery),
+                )
+            }
+        } else {
+            let tracks: Vec<ui.GridTrack> = []
+            for _ in 0..tab.columns.len() {
+                tracks.push(ui.GridTrack.fr(1.0))
+            }
+
+            v.grid("table_header", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, tracks.view_of()) { mut v =>
+                for c in 0..tab.columns.len() {
+                    v.text_box("hdr_$c", tab.columns[c], .Fill, .Hug, col_hdr_style)
+                }
+            }
+
+            v.scroll("table_body_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                if tab.rows.is_empty() {
+                    v.text("zero_rows", "Query returned 0 rows.", meta_style)
+                } else {
+                    v.grid("table_rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, tracks.view_of()) { mut v =>
+                        let max_rows = if tab.rows.len() > 250 { 250 } else { tab.rows.len() }
+                        for r in 0..max_rows {
+                            let is_even = (r % 2) == 0
+                            let row = tab.rows[r]
+                            let null_row = tab.is_null[r]
+                            for c in 0..tab.columns.len() {
+                                let txt = if c < row.len() { row[c] } else { "" }
+                                let is_n = if c < null_row.len() { null_row[c] } else { false }
+                                let st = if is_n {
+                                    if is_even { cell_null_even } else { cell_null_odd }
+                                } else {
+                                    if is_even { cell_even_style } else { cell_odd_style }
+                                }
+                                v.text_box("c_${r}_${c}", txt, .Fill, .Hug, st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_create_table_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    if !s.create_table_open {
+        return
+    }
+
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.60)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.45))
+        radius: 12.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let preview_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let chip_off = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0)
+        radius: 6.0
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        color: .Some(t.muted)
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.08))
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let chip_on = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0)
+        radius: 6.0
+        bg: .Some(t.accent.with_alpha(0.26))
+        border_w: 1.0
+        border: .Some(t.accent.with_alpha(0.75))
+        color: .Some(t.text)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let remove_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0)
+        radius: 6.0
+        color: .Some(t.muted)
+        hover_bg: .Some(ui.Color.srgb(239u8, 68u8, 68u8, 0.20))
+        hover_color: .Some(t.text)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    })
+
+    let drafts = build_drafts(s.new_table_cols.view_of())
+    let plan = plan_create_table(s.new_table_field.value, drafts.view_of())
+
+    v.stack("create_table_modal", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("modal_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.CloseCreateTable)
+        v.decorative()
+
+        v.col("modal_center", ui.Box.fill()) { mut v =>
+            v.spacer("m_top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("modal_mid", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("m_left", .Fill, .Fixed { pt: 0.0 })
+
+                v.col("modal_panel", ui.Box { style: panel_st, w: .Fixed { pt: 700.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseCreateTable)
+
+                    v.row("m_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("m_title", "Create New Table", title_st)
+                        ui.kit.button(mut v, "m_close_x", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CloseCreateTable)
+                    }
+
+                    v.col("tname_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("tname_lbl", "TABLE NAME", label_st)
+                        ui.kit.field(mut v, "new_table_name", "e.g. users, notes, invoices", s.new_table_field, .Dark, { move c => .TableNameChanged(move c) })
+                    }
+
+                    v.row("cols_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("cols_lbl", "COLUMNS (${s.new_table_cols.len()})", label_st)
+                        ui.kit.button(mut v, "add_col_btn", "+ Add Column", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .AddColumn)
+                    }
+
+                    v.scroll("cols_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 240.0, gap: 8.0 }) { mut v =>
+                        for i in 0..s.new_table_cols.len() {
+                            let col = s.new_table_cols[i]
+                            v.row("col_row_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.col("cname_wrap_$i", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    let idx = i
+                                    ui.kit.field(mut v, "cname_$i", "column_name", col.name_field, .Dark, { move c => .ColNameChanged { ix: idx, change: move c } })
+                                }
+
+                                let idx_t = i
+                                ui.kit.segments(
+                                    mut v,
+                                    "ctype_$i",
+                                    ["INT", "TEXT", "REAL", "BLOB"],
+                                    col.type_ix,
+                                    216.0,
+                                    .Dark,
+                                    { pick_ix => .ColTypeChanged { ix: idx_t, type_ix: pick_ix } },
+                                )
+
+                                let pk_st = if col.primary_key { chip_on } else { chip_off }
+                                v.button_box("cpk_$i", "PK", .Fixed { pt: 42.0 }, .Hug, pk_st, .ColTogglePk(i))
+
+                                let nn_st = if col.not_null { chip_on } else { chip_off }
+                                v.button_box("cnn_$i", "NOT NULL", .Fixed { pt: 78.0 }, .Hug, nn_st, .ColToggleNotNull(i))
+
+                                if s.new_table_cols.len() > 1 {
+                                    v.button_box("crm_$i", "x", .Fixed { pt: 28.0 }, .Hug, remove_st, .RemoveColumn(i))
+                                } else {
+                                    v.spacer("crm_sp_$i", .Fixed { pt: 28.0 }, .Fixed { pt: 0.0 })
+                                }
+                            }
+                        }
+                    }
+
+                    v.col("preview_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("preview_lbl", "GENERATED SQL", label_st)
+                        let preview_txt = if !plan.sql.is_empty() { plan.sql } else { "-- ${plan.error}" }
+                        v.text_box("preview_sql", preview_txt, .Fill, .Hug, preview_st)
+                    }
+
+                    if !s.create_table_error.is_empty() {
+                        ui.kit.callout(mut v, "create_tbl_err", .Danger, "Cannot Create Table", s.create_table_error, .Dark)
+                    }
+
+                    v.row("m_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                        ui.kit.button(mut v, "m_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .CloseCreateTable)
+                        ui.kit.button(mut v, "m_submit", "Create Table", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .SubmitCreateTable)
+                    }
+                }
+
+                v.spacer("m_right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("m_bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+fn draw_engine_info_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    if !s.engine_info_open {
+        return
+    }
+
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.60)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.45))
+        radius: 12.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    let section_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let item_title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let item_body_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let url_st = v.style(ui.Style {
+        color: .Some(t.accent)
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+    })
+
+    v.stack("engine_info_modal", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("info_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.CloseEngineInfo)
+        v.decorative()
+
+        v.col("info_center", ui.Box.fill()) { mut v =>
+            v.spacer("i_top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("info_mid", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("i_left", .Fill, .Fixed { pt: 0.0 })
+
+                v.col("info_panel", ui.Box { style: panel_st, w: .Fixed { pt: 680.0 }, h: .Hug, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseEngineInfo)
+
+                    v.row("i_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("i_hdr_left", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("i_title", "About bsqlite", title_st)
+                            ui.kit.badge(mut v, "i_ver_badge", "Blood $BSQLITE_VERSION", .Accent, .Dark)
+                            ui.kit.badge(mut v, "i_ffi_badge", "Pure Blood / No C FFI", .Neutral, .Dark)
+                        }
+                        ui.kit.button(mut v, "i_close_x", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CloseEngineInfo)
+                    }
+
+                    v.text_box(
+                        "i_intro",
+                        "This app queries SQLite 3 files using pkg/bsqlite from anomalyco/blood — a from-scratch, pure-Blood SQLite 3 reader, transaction engine, and WAL writer (not a wrapper around libsqlite3).",
+                        .Fill,
+                        .Hug,
+                        sub_st,
+                    )
+
+                    ui.kit.callout(
+                        mut v,
+                        "i_warn",
+                        .Warn,
+                        "README Limitations (as of Blood $BSQLITE_VERSION)",
+                        "bsqlite is pre-alpha and does not implement 100% of C SQLite 3. Review the limitations below before using it on complex or production databases.",
+                        .Dark,
+                    )
+
+                    v.scroll("i_limits_scroll", ui.Box { w: .Fill, h: .Hug, max_h: 260.0, gap: 8.0 }) { mut v =>
+                        v.col("lim_sql", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                            v.text("lim_sql_t", "Unsupported SQL Syntax & Functions", item_title_st)
+                            v.text_box(
+                                "lim_sql_b",
+                                "No WITH RECURSIVE, RIGHT/FULL/NATURAL joins, ATTACH/DETACH, EXPLAIN / EXPLAIN QUERY PLAN, ANALYZE, REGEXP, ORDER BY inside aggregates, general correlated subqueries, or json_group_array / json_group_object / json_pretty / jsonb_*.",
+                                .Fill,
+                                .Hug,
+                                item_body_st,
+                            )
+                        }
+
+                        v.col("lim_schema", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                            v.text("lim_schema_t", "Schema, Encoding & Virtual Table Limits", item_title_st)
+                            v.text_box(
+                                "lim_schema_b",
+                                "No UTF-16 databases, auto-vacuum writes, expression indexes, custom collations, VACUUM INTO, or virtual tables other than FTS5 (subset) and built-in json_each / json_tree.",
+                                .Fill,
+                                .Hug,
+                                item_body_st,
+                            )
+                        }
+
+                        v.col("lim_runtime", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+                            v.text("lim_runtime_t", "Clock, WAL & Locking Caveats", item_title_st)
+                            v.text_box(
+                                "lim_runtime_b",
+                                "SQL date/time functions ('now', CURRENT_TIMESTAMP) use a frozen clock (2026-12-15 16:00:00 UTC) unless explicitly set via set_clock_wall_ns. WAL commits are capped at 262,144 frames (~1 GiB at 4 KiB pages) per WAL generation until checkpointed.",
+                                .Fill,
+                                .Hug,
+                                item_body_st,
+                            )
+                        }
+                    }
+
+                    v.col("i_links_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("i_links_lbl", "REPOSITORY & DOCUMENTATION", section_st)
+                        v.text_box("i_url_preview", BSQLITE_PKG_URL, .Fill, .Hug, url_st)
+                        v.row("i_links_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.button(mut v, "open_bsqlite_pkg", "Open pkg/bsqlite ->", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .OpenExternalUrl(BSQLITE_PKG_URL))
+                            ui.kit.button(mut v, "open_bsqlite_readme", "Read bsqlite README ->", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .OpenExternalUrl(BSQLITE_README_URL))
+                            ui.kit.button(mut v, "open_blood_repo", "anomalyco/blood ->", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OpenExternalUrl(BLOOD_REPO_URL))
+                        }
+                    }
+
+                    if !s.engine_info_error.is_empty() {
+                        ui.kit.callout(mut v, "i_link_err", .Danger, "Link Error", s.engine_info_error, .Dark)
+                    }
+                }
+
+                v.spacer("i_right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("i_bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+fn draw_quick_fn_modal(s: AppState, mut v: ui.View<Msg>, t: ui.Theme) {
+    if !s.create_qfn_open {
+        return
+    }
+
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.60)
+    let stack_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.zero()
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.subtle.with_alpha(0.45))
+        radius: 12.0
+        pad: ui.Insets.all(20.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let qfn_sql_id = v.scope_id().child("qfn_sql_input")
+    let sql_input_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 8.0)
+        radius: 6.0
+        focus_for: qfn_sql_id
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+    })
+
+    let editor_sql = active_tab_sql(s)
+
+    v.stack("create_qfn_modal", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("qfn_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(.CloseCreateQuickFn)
+        v.decorative()
+
+        v.col("qfn_center", ui.Box.fill()) { mut v =>
+            v.spacer("q_top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("qfn_mid", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("q_left", .Fill, .Fixed { pt: 0.0 })
+
+                v.col("qfn_panel", ui.Box { style: panel_st, w: .Fixed { pt: 600.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .CloseCreateQuickFn)
+
+                    v.row("q_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("q_title", "New Quick Function", title_st)
+                        ui.kit.button(mut v, "q_close_x", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .CloseCreateQuickFn)
+                    }
+
+                    v.text_box(
+                        "q_sub",
+                        "Save a reusable SQL query or command to the left sidebar. Stored locally in quick_functions.json.",
+                        .Fill,
+                        .Hug,
+                        sub_st,
+                    )
+
+                    v.col("q_name_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("q_name_lbl", "FUNCTION NAME", label_st)
+                        ui.kit.field(mut v, "qfn_name_input", "e.g. Open Tasks, Table Counts, Recent Rows", s.qfn_name_field, .Dark, { move c => .QuickFnNameChanged(move c) })
+                    }
+
+                    v.col("q_sql_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.row("q_sql_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("q_sql_lbl", "SQL STATEMENT", label_st)
+                            if !editor_sql.trim().is_empty() {
+                                ui.kit.button(mut v, "use_cur_sql_btn", "Use Current Editor SQL", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .UseEditorSqlInQuickFn)
+                            }
+                        }
+                        v.text_field(
+                            "qfn_sql_input",
+                            "SELECT * FROM tasks WHERE done = 0",
+                            s.qfn_sql_field,
+                            ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 38.0 }
+                                font: .Some(ui.Font.sized(12.5, ui.FACE_MONO))
+                                style: sql_input_st
+                            },
+                            { move c => .QuickFnSqlChanged(move c) },
+                        )
+                    }
+
+                    if !s.create_qfn_error.is_empty() {
+                        ui.kit.callout(mut v, "qfn_err", .Danger, "Cannot Save Quick Function", s.create_qfn_error, .Dark)
+                    }
+
+                    v.row("q_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                        ui.kit.button(mut v, "q_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .CloseCreateQuickFn)
+                        ui.kit.button(mut v, "q_submit", "Save Function", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .SubmitQuickFn)
+                    }
+                }
+
+                v.spacer("q_right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("q_bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+
+    let root_style = v.style(ui.Style {
+        bg: .Some(t.bg)
+    })
+    // Unified macOS 52pt titlebar strip: leading 88pt reserved cleanly for red/yellow/green traffic lights
+    let titlebar_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets { left: 88.0, right: 14.0, top: 0.0, bottom: 0.0 }
+    })
+    let titlebar_sep_style = v.style(ui.Style {
+        bg: .Some(t.border)
+    })
+    let card_style = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let brand_style = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font.sized(14.0, ui.FACE_BOLD)
+    })
+    let db_name_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    let label_style = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+
+    let tab = if s.active_tab < s.tabs.len() { s.tabs[s.active_tab].clone() } else { QueryTab {} }
+    let editor_key = "sql_editor_${tab.id}"
+    let sql_id = v.scope_id().child(editor_key)
+    let sql_field_style = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 9.0)
+        radius: 7.0
+        focus_for: sql_id
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+        font: ui.Font.sized(13.0, ui.FACE_MONO)
+    })
+
+    v.key(.Enter, ui.Mods { cmd: true }, .RunQuery)
+    v.key(.Char { ch: 116u32 }, ui.Mods { cmd: true }, .NewQueryTab)
+
+    let db_label = if s.connected_path.trim().is_empty() {
+        ""
+    } else {
+        std.path.file_name_in(std.path.host_flavor(), s.connected_path.trim()) catch {
+            NotFound => s.connected_path.trim()
+        }
+    }
+
+    v.stack("app_layers", ui.Box.fill()) { mut v =>
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_style }) { mut v =>
+            // Native-aligned 52pt macOS Unified Titlebar
+            v.row("titlebar", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 10.0, align: .Center, style: titlebar_style }) { mut v =>
+                if !s.app_icon.is_none() {
+                    v.image("app_icon", ui.Size { w: 24.0, h: 24.0 }, s.app_icon)
+                }
+                v.text("brand", APP_TITLE, brand_style)
+                if !db_label.is_empty() {
+                    v.text("tb_db_name", "— $db_label", db_name_style)
+                }
+                ui.kit.button(mut v, "engine_badge_btn", "$BSQLITE_VERSION · Limitations", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OpenEngineInfo)
+
+                v.col("db_path_wrap", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    ui.kit.field(mut v, "db_path", "Path to .db / .sqlite file", s.db_field, .Dark, { move c => .DbPathChanged(move c) })
+                }
+
+                ui.kit.button(mut v, "new_db_btn", "New DB...", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .NewDb)
+                ui.kit.button(mut v, "browse_btn", "Browse...", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .BrowseDb)
+                ui.kit.button(mut v, "connect_btn", "Connect", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .ConnectDb)
+            }
+
+            // Hairline titlebar separator
+            v.rect("titlebar_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: titlebar_sep_style })
+
+            // Main split view below titlebar: Sidebar + Tabbed Query Workspace
+            v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                draw_sidebar(s, mut v, t)
+
+                v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                    // Tabbed query strip (+ New Tab & History toggle)
+                    draw_query_tabs(s, mut v, t)
+
+                    // Optional query run log panel
+                    draw_history_panel(s, mut v, t)
+
+                    // Active tab SQL editor card
+                    v.col("query_card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_style }) { mut v =>
+                        v.row("query_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            v.text("query_lbl", "SQL QUERY · ${tab.title}", label_style)
+                            v.row("query_actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                ui.kit.kbd(mut v, "run_kbd", "Cmd+Enter", .Dark)
+                                ui.kit.button(mut v, "save_qfn_btn", "Save as Function", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, .OpenCreateQuickFn(tab.sql_field.value.trim()))
+                                ui.kit.button(mut v, "clear_btn", "Clear", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ClearQuery)
+                                ui.kit.button(mut v, "run_btn", "Run Query", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .RunQuery)
+                            }
+                        }
+
+                        v.text_field(
+                            editor_key,
+                            "SELECT * FROM projects",
+                            tab.sql_field,
+                            ui.FieldSpec {
+                                w: .Fill
+                                h: .Fixed { pt: 38.0 }
+                                font: .Some(ui.Font.sized(13.0, ui.FACE_MONO))
+                                style: sql_field_style
+                            },
+                            { move c => .SqlChanged(move c) },
+                        )
+                    }
+
+                    // Active tab results table
+                    draw_results(s, tab, mut v, t)
+                }
+            }
+        }
+
+        draw_create_table_modal(s, mut v, t)
+        draw_engine_info_modal(s, mut v, t)
+        draw_quick_fn_modal(s, mut v, t)
+    }
+}
+
+fn window_title(s: AppState) -> str {
+    let path = s.connected_path.trim()
+    if path.is_empty() {
+        return APP_TITLE
+    }
+    let name = std.path.file_name_in(std.path.host_flavor(), path) catch {
+        NotFound => path.clone()
+    }
+    "$APP_TITLE — $name"
+}
+
+fn resolve_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if (std.sys.Fs.exists("sample.db") ?? false) || (std.sys.Fs.exists("package.blood") ?? false) {
+        return "."
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let dir = std.path.join(home, ".bsqlite-studio")
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return "." }
+        return dir
+    }
+    "."
+}
+
+fn load_toolbar_icon_rgba() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = ["assets/app-icon-64.rgba"]
+    if std.sys.Env.var("BSQLITE_STUDIO_ICON") is .Some(env_path) && !env_path.is_empty() {
+        candidates.push(env_path)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        candidates.push(std.path.join(home, "github/BSqlite-Studio/assets/app-icon-64.rgba"))
+    }
+    for i in 0..candidates.len() {
+        let path = candidates[i]
+        if (std.sys.Fs.exists(path) ?? false) {
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => continue }
+            if bytes.len() == 64 * 64 * 4 {
+                return .Some(move bytes)
+            }
+        }
+    }
+    .None
+}
+
+fn run_studio(move state: AppState) -> u8 needs { std.sys.Env, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: 1220.0, h: 780.0 }
+            min: .Some(ui.app.Size { w: 900.0, h: 560.0 })
+            toolbar: .Unified { sidebar_w: 0.0 }
+        }
+    }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window_with(ui.app.MAIN, window_title(s), spec)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+            if load_toolbar_icon_rgba() is .Some(rgba) {
+                let uploaded = ui.ImageId.none()
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    uploaded = sh.upload_image(rgba.view_of(), 64, 64)
+                }
+                s.app_icon = uploaded
+            }
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    handle_msg(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live } {
+        let data_dir = resolve_data_dir()
+        let qfn_path = if data_dir == "." {
+            QUICK_FUNCTIONS_FILE
+        } else {
+            std.path.join(data_dir, QUICK_FUNCTIONS_FILE)
+        }
+        let args = std.os.args()
+        let startup_err = ""
+        let initial_path = if !args.is_empty() {
+            args[0].clone()
+        } else {
+            let default_db = if data_dir == "." {
+                "sample.db"
+            } else {
+                std.path.join(data_dir, "sample.db")
+            }
+            ensure_sample_db(default_db) catch {
+                e => { startup_err = "Could not create sample.db: ${bsqlite.error_text(e)}" }
+            }
+            default_db
+        }
+
+        let state = AppState {
+            quick_functions: load_quick_functions(qfn_path)
+            quick_functions_path: qfn_path
+        }
+        if !startup_err.is_empty() {
+            state.banner_error = startup_err
+        }
+        state.db_field.set(initial_path)
+        refresh_tables(mut state)
+        if !state.tables.is_empty() {
+            let first = state.tables[0].name.clone()
+            state.selected_table = first.clone()
+            state.tabs[0].title = first.clone()
+            state.tabs[0].sql_field.set("SELECT * FROM ${quote_ident(first)} LIMIT 100")
+            execute_current_sql(mut state)
+        } else {
+            state.tabs[0].sql_field.set("SELECT sqlite_version()")
+        }
+
+        run_studio(move state)
+    }
+}
